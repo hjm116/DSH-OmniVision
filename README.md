@@ -1,4 +1,6 @@
-# OmniVision Companion (`@local/dsh-omnivision` v0.15.3)
+# DSH-OmniVision（`@local/dsh-omnivision`）
+
+> 版本与下载以 [Releases](https://github.com/hjm116/DSH-OmniVision/releases) 为准。
 
 面向 **DeepSeek Harness (DSH)** 与 **DeepSeek-V4.1-Flash 原生多模态** 的开源全感官桌面伴侣底座——让你的鲸鱼娘真正拥有**看屏、听剧、陪玩/单机代打、弹幕字幕（预览）**能力，同时 100% 保持你原有的人设与说话风格。
 

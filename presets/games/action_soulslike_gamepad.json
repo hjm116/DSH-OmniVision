@@ -1,0 +1,102 @@
+{
+  "name": "动作/魂系手柄快反射模板（复合条件 + 虚拟 Xbox 手柄）",
+  "genre": "action_soulslike",
+  "description": "演示 v0.17 复合条件(all)：仅当左下角血条红区 < 30% 且右下角道具栏非暗态时，才按手柄 X 键喝原素瓶（默认 dryRun 干跑，确认无误后开启 live）。",
+  "fps": 30,
+  "rules": [
+    {
+      "id": "low_hp_estus_gamepad",
+      "name": "低血且道具可用时按手柄 X 喝药",
+      "modes": [
+        "normal",
+        "dodge_priority"
+      ],
+      "condition": {
+        "all": [
+          {
+            "type": "color_ratio",
+            "roi": [
+              0.06,
+              0.05,
+              0.25,
+              0.03
+            ],
+            "rgbMin": [
+              150,
+              10,
+              10
+            ],
+            "rgbMax": [
+              255,
+              80,
+              80
+            ],
+            "operator": "lt",
+            "threshold": 0.3
+          },
+          {
+            "type": "color_ratio",
+            "roi": [
+              0.06,
+              0.8,
+              0.08,
+              0.12
+            ],
+            "rgbMin": [
+              140,
+              90,
+              20
+            ],
+            "rgbMax": [
+              255,
+              220,
+              120
+            ],
+            "operator": "gt",
+            "threshold": 0.12
+          }
+        ]
+      },
+      "cooldownMs": 4500,
+      "action": {
+        "type": "gamepad_button",
+        "button": "x",
+        "durationMs": 90
+      }
+    },
+    {
+      "id": "dodge_roll_gamepad",
+      "name": "闪避优先模式下按手柄 B 翻滚",
+      "modes": [
+        "dodge_priority"
+      ],
+      "condition": {
+        "type": "color_ratio",
+        "roi": [
+          0.42,
+          0.38,
+          0.16,
+          0.2
+        ],
+        "rgbMin": [
+          210,
+          170,
+          20
+        ],
+        "rgbMax": [
+          255,
+          255,
+          130
+        ],
+        "operator": "gt",
+        "threshold": 0.15
+      },
+      "cooldownMs": 1200,
+      "action": {
+        "type": "gamepad_button",
+        "button": "b",
+        "durationMs": 70
+      }
+    }
+  ]
+}

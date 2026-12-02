@@ -25,7 +25,11 @@ import argparse
 import atexit
 import base64
 import ctypes
+import hmac
 import io
+import secrets
+import signal
+import stat
 import json
 import math
 import os
@@ -69,9 +73,91 @@ LOG_LOCK = threading.Lock()
 
 
 def log(msg: str) -> None:
-    with LOG_LOCK:
-        sys.stderr.write(f"[omnivision] {msg}\n")
-        sys.stderr.flush()
+    try:
+        with LOG_LOCK:
+            err = sys.stderr
+            if err is not None:
+                err.write(f"[omnivision] {msg}\n")
+                err.flush()
+    except Exception:
+        pass
+
+AUTH_TOKEN: str = ""
+OWN_FRAMES_SUBDIR = "omnivision-frames"
+OWN_FRAME_NAME_RE = re.compile(
+    r"^(?:\d{8}-\d{6}_\d{3}(?:_[A-Za-z0-9_-]+)?(?:-marked)?|sheet_\d{13,})\.jpg$"
+)
+FRAME_MAX_FILES_DEFAULT = max(10, int(os.environ.get("OMNIVISION_MAX_FRAMES") or 200))
+FRAME_TTL_HOURS_DEFAULT = max(0.0, float(os.environ.get("OMNIVISION_FRAME_TTL_HOURS") or 24.0))
+
+
+def resolve_managed_frames_dir(base_dir: str) -> str:
+    """Isolate OmniVision screenshots inside `<base_dir>/omnivision-frames`."""
+    norm = os.path.normpath(os.path.abspath(base_dir))
+    if os.path.basename(norm).lower() == OWN_FRAMES_SUBDIR:
+        return norm
+    return os.path.join(norm, OWN_FRAMES_SUBDIR)
+
+
+def is_omnivision_frame_filename(filename: str) -> bool:
+    return bool(OWN_FRAME_NAME_RE.match(os.path.basename(str(filename or ""))))
+
+
+def prune_frames_dir(
+    frames_dir: str,
+    max_files: int = FRAME_MAX_FILES_DEFAULT,
+    max_age_hours: float = FRAME_TTL_HOURS_DEFAULT,
+    legacy_dir: str = "",
+) -> dict:
+    """Prune ONLY expired/excess OmniVision-generated frames matching OWN_FRAME_NAME_RE.
+    Never deletes non-plugin user images (e.g. family_photo.jpg, wedding_2019.JPG, design_mockup.png).
+    Also cleans matching legacy plugin-named frames in `legacy_dir` if provided."""
+    dirs_to_scan: list[str] = []
+    for d in (frames_dir, legacy_dir):
+        if d and os.path.isdir(d):
+            nd = os.path.normpath(os.path.abspath(d))
+            if nd not in dirs_to_scan:
+                dirs_to_scan.append(nd)
+    if not dirs_to_scan:
+        return {"ok": True, "pruned": 0, "remaining": 0, "maxFiles": max(1, int(max_files)), "ttlHours": float(max_age_hours)}
+    now = time.time()
+    cutoff = (now - float(max_age_hours) * 3600.0) if max_age_hours > 0 else 0.0
+    entries: list[tuple[float, str]] = []
+    for d in dirs_to_scan:
+        for fn in os.listdir(d):
+            if not is_omnivision_frame_filename(fn):
+                continue
+            full = os.path.join(d, fn)
+            try:
+                st = os.stat(full)
+                if os.path.isfile(full):
+                    entries.append((st.st_mtime, full))
+            except OSError:
+                continue
+    entries.sort(key=lambda x: x[0])  # oldest first
+    pruned = 0
+    kept: list[tuple[float, str]] = []
+    for mtime, full in entries:
+        if cutoff > 0 and mtime < cutoff:
+            try:
+                os.remove(full)
+                pruned += 1
+            except OSError:
+                kept.append((mtime, full))
+        else:
+            kept.append((mtime, full))
+    cap = max(1, int(max_files))
+    if len(kept) > cap:
+        excess = len(kept) - cap
+        for _, full in kept[:excess]:
+            try:
+                os.remove(full)
+                pruned += 1
+            except OSError:
+                pass
+        kept = kept[excess:]
+    return {"ok": True, "pruned": pruned, "remaining": len(kept), "maxFiles": cap, "ttlHours": float(max_age_hours)}
+
 
 
 def dpi_aware() -> None:
@@ -135,6 +221,8 @@ SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN = 7
 
 
 def virtual_screen() -> tuple[int, int, int, int]:
+    if not hasattr(ctypes, "windll"):
+        return (0, 0, 1920, 1080)
     u = ctypes.windll.user32
     return (
         int(u.GetSystemMetrics(SM_XVIRTUALSCREEN)),
@@ -795,16 +883,86 @@ VK = {
 }
 
 
-def click_at(x: int, y: int, button: str = "left", double: bool = False) -> None:
-    u = ctypes.windll.user32
+def _resolve_action_driver(driver=None):
+    if driver is not None:
+        return driver
+    svc = globals().get("SERVICE")
+    comp = getattr(svc, "companion", None) if svc is not None else None
+    return getattr(comp, "driver", None) if comp is not None else None
+
+
+def _assert_action_driver_open(driver) -> None:
+    if driver is None:
+        return
+    if getattr(driver, "_closing", False):
+        raise RuntimeError("DRIVER_CLOSING: sidecar 正在关闭，拒绝新输入")
+    estop = getattr(driver, "emergency_stop_event", None)
+    if estop is not None and estop.is_set():
+        raise RuntimeError("EMERGENCY_STOPPED: vision_action 已被急停锁定，请用户执行 /omnivision reset 解除")
+
+
+def _begin_input_down(driver, down_fn, up_fn):
+    """Atomically verify _closing/estop under driver._lock, invoke down_fn, and register up_fn.
+    Freeze blocks new down events only; registered up_fn is always permitted to release."""
+    drv = _resolve_action_driver(driver)
+    if drv is not None and hasattr(drv, "acquire_external_down"):
+        tok = drv.acquire_external_down(down_fn, up_fn)
+        return (drv, tok, up_fn)
+    _assert_action_driver_open(drv)
+    down_fn()
+    return (None, None, up_fn)
+
+
+def _move_cursor_checked(driver, u, x: int, y: int) -> None:
+    drv = _resolve_action_driver(driver)
+    if drv is not None and hasattr(drv, "_lock"):
+        with drv._lock:
+            _assert_action_driver_open(drv)
+            u.SetCursorPos(int(x), int(y))
+        return
+    _assert_action_driver_open(drv)
     u.SetCursorPos(int(x), int(y))
+
+
+def _finish_input_up(handle) -> None:
+    if handle is None:
+        return
+    drv, tok, up_fn = handle
+    if drv is not None and tok is not None and hasattr(drv, "release_external_hold"):
+        drv.release_external_hold(tok)
+        return
+    try:
+        up_fn()
+    except Exception as e1:
+        log(f"[warn] 输入释放首次失败（无 driver 登记），重试一次：{type(e1).__name__}: {e1}")
+        try:
+            up_fn()
+        except Exception as e2:
+            log(f"[warn] 输入释放重试仍失败：{type(e2).__name__}: {e2}")
+            raise
+
+
+def click_at(x: int, y: int, button: str = "left", double: bool = False, driver=None) -> None:
+    drv = _resolve_action_driver(driver)
+    _assert_action_driver_open(drv)
+    u = ctypes.windll.user32
+    _move_cursor_checked(drv, u, x, y)
     time.sleep(0.02)
     down = 0x0002 if button == "left" else 0x0008
     up = 0x0004 if button == "left" else 0x0010
     for _ in range(2 if double else 1):
-        u.mouse_event(down, 0, 0, 0, 0)
-        time.sleep(0.03)
-        u.mouse_event(up, 0, 0, 0, 0)
+        handle = _begin_input_down(
+            drv,
+            lambda d=down: u.mouse_event(d, 0, 0, 0, 0),
+            lambda up_f=up: u.mouse_event(up_f, 0, 0, 0, 0),
+        )
+        try:
+            time.sleep(0.03)
+        finally:
+            try:
+                _finish_input_up(handle)
+            except Exception as rel_err:
+                log(f"[warn] click_at 释放鼠标按键失败（button={button}）：{type(rel_err).__name__}: {rel_err}")
         if double:
             time.sleep(0.08)
 
@@ -815,19 +973,36 @@ def _key_event(vk: int, up: bool = False) -> None:
     ctypes.windll.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
 
 
-def send_unicode(text: str) -> None:
+def _unicode_event(code: int, up: bool = False) -> None:
+    flags = (KEYEVENTF_UNICODE | KEYEVENTF_KEYUP) if up else KEYEVENTF_UNICODE
+    inp = _INPUT(type=1)
+    inp.union.ki = _KEYBDINPUT(wVk=0, wScan=code, dwFlags=flags, time=0, dwExtraInfo=None)
+    ctypes.windll.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
+
+
+def send_unicode(text: str, driver=None) -> None:
     """按 Unicode 直接注入，不走输入法（中文/emoji 也能进）。"""
+    drv = _resolve_action_driver(driver)
+    _assert_action_driver_open(drv)
     units = text.encode("utf-16-le")
     for i in range(0, len(units), 2):
         code = int.from_bytes(units[i : i + 2], "little")
-        for flags in (KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP):
-            inp = _INPUT(type=1)
-            inp.union.ki = _KEYBDINPUT(wVk=0, wScan=code, dwFlags=flags, time=0, dwExtraInfo=None)
-            ctypes.windll.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
+        handle = _begin_input_down(
+            drv,
+            lambda c=code: _unicode_event(c, False),
+            lambda c=code: _unicode_event(c, True),
+        )
+        try:
+            pass
+        finally:
+            try:
+                _finish_input_up(handle)
+            except Exception as rel_err:
+                log(f"[warn] send_unicode 释放字符码元失败（code={code}）：{type(rel_err).__name__}: {rel_err}")
         time.sleep(0.004)
 
 
-def send_keys(combo: str) -> None:
+def send_keys(combo: str, driver=None) -> None:
     """支持 "enter" / "esc" / "ctrl+s" / "shift+tab" 这种组合。"""
     parts = [p.strip().lower() for p in str(combo or "").split("+") if p.strip()]
     if not parts:
@@ -840,12 +1015,28 @@ def send_keys(combo: str) -> None:
             vks.append(ord(p.upper()))
         else:
             raise ValueError(f"不认识的键名：{p}")
-    for vk in vks:
-        _key_event(vk, False)
-        time.sleep(0.01)
-    for vk in reversed(vks):
-        _key_event(vk, True)
-        time.sleep(0.01)
+    drv = _resolve_action_driver(driver)
+    _assert_action_driver_open(drv)
+    pressed: list = []
+    try:
+        for vk in vks:
+            handle = _begin_input_down(
+                drv,
+                lambda code=vk: _key_event(code, False),
+                lambda code=vk: _key_event(code, True),
+            )
+            pressed.append(handle)
+            time.sleep(0.01)
+    finally:
+        for handle in reversed(pressed):
+            try:
+                _finish_input_up(handle)
+            except Exception as rel_err:
+                log(f"[warn] send_keys 释放按键失败（combo={combo}）：{type(rel_err).__name__}: {rel_err}")
+            try:
+                time.sleep(0.01)
+            except Exception:
+                pass
 
 
 # ------------------------------------------------------------------ OCR
@@ -1020,7 +1211,7 @@ class OcrEngine:
 
     # -- 主入口 --------------------------------------------------------
 
-    def run(self, img: Image.Image) -> tuple[list[dict], dict]:
+    def run(self, img: Image.Image, force: bool = False) -> tuple[list[dict], dict]:
         arr = np.asarray(img.convert("RGB"))[:, :, ::-1].copy()  # RGB -> BGR
         h, w = arr.shape[:2]
         with self.lock:
@@ -1028,8 +1219,8 @@ class OcrEngine:
             self._apply_det_mode(w, h)
             coarse = self._coarse_sig(arr)
 
-            # 快路径：同尺寸 + 同粗签名 → 逐框验证签名，全对就复用
-            if coarse == self.last_coarse and self.last_shape == (w, h) and self.last_items:
+            # 快路径：仅非强制重解析且同尺寸 + 同粗签名 → 逐框验证签名，全对就复用
+            if (not force) and coarse == self.last_coarse and self.last_shape == (w, h) and self.last_items:
                 ok = True
                 for it in self.last_items:
                     x, y, bw, bh = it["box"]
@@ -1392,27 +1583,67 @@ def apply_semantic(elements: list[dict], sem: dict) -> None:
 HASH_TOLERANCE = 5  # dHash 汉明距离 <= 5 视为同一界面（吃掉光标/抗锯齿抖动）
 
 
+CACHE_MEAN_DIFF_THRESHOLD = 0.8        # 1/8 缩略图全图平均灰度差 >= 0.8 (0..255) 视为画面已变化
+CACHE_PIXEL_DIFF_DELTA = 12            # 单像素灰度变化 > 12 计为有效变化点
+CACHE_PIXEL_DIFF_MIN_COUNT = 4         # 至少 4 个有效变化点即判变化（吃掉 1~3px 光标闪烁）
+CACHE_BLOCK_DIFF_THRESHOLD = 5.0       # 4x4 缩略图块 (= 32x32 屏幕像素) 均值差 > 5.0 即判变化
+
+
+def _thumbnails_visually_same(
+    cached_small: np.ndarray,
+    cur_small: np.ndarray,
+    region: tuple[int, int, int, int] = (0, 0, 0, 0),
+) -> bool:
+    """Verify two small_gray thumbnails are genuinely unchanged (prevents coarse 9x8 dHash
+    false cache hits when text, dialogs, window dimensions, or localized UI regions changed)."""
+    if cached_small.shape != cur_small.shape:
+        return False
+    diff = np.abs(cur_small.astype(np.int16) - cached_small.astype(np.int16))
+    if float(diff.mean()) >= CACHE_MEAN_DIFF_THRESHOLD:
+        return False
+    if int(np.count_nonzero(diff > CACHE_PIXEL_DIFF_DELTA)) >= CACHE_PIXEL_DIFF_MIN_COUNT:
+        return False
+    if block_changes(cached_small, cur_small, region, threshold=CACHE_BLOCK_DIFF_THRESHOLD):
+        return False
+    return True
+
+
 class FrameCache:
     def __init__(self, cap: int = 48):
         self.cap = cap
-        self.items: "OrderedDict[int, dict]" = OrderedDict()
+        self.items: "OrderedDict[tuple, dict]" = OrderedDict()
         self.hits = 0
         self.misses = 0
 
-    def find(self, h: int, genre: tuple) -> dict | None:
+    def find(
+        self,
+        h: int,
+        genre: tuple,
+        cur_small: np.ndarray | None = None,
+        region: tuple[int, int, int, int] = (0, 0, 0, 0),
+    ) -> dict | None:
         for key, item in list(self.items.items()):
             if key[1] != genre:
                 continue
             if hamming(key[0], h) <= HASH_TOLERANCE:
+                cached_small = item.get("small")
+                if cur_small is not None and cached_small is not None:
+                    if not _thumbnails_visually_same(cached_small, cur_small, region):
+                        continue
                 self.items.move_to_end(key)
                 self.hits += 1
                 return item
         self.misses += 1
         return None
 
-    def put(self, h: int, genre: tuple, payload: dict) -> None:
+    def put(self, h: int, genre: tuple, payload: dict, small: np.ndarray | None = None) -> None:
         key = (h, genre)
-        self.items[key] = {"genre": genre, "payload": payload, "at": time.time()}
+        self.items[key] = {
+            "genre": genre,
+            "payload": payload,
+            "small": small.copy() if small is not None else None,
+            "at": time.time(),
+        }
         self.items.move_to_end(key)
         while len(self.items) > self.cap:
             self.items.popitem(last=False)
@@ -1512,7 +1743,8 @@ def build_crop_grid(frame_path: str, elements: list[dict], offset: tuple[int, in
 def read_local_prompt() -> str:
     path = os.path.join(os.path.dirname(PROMPT_PATH), "understand_local.md")
     try:
-        return open(path, encoding="utf-8").read()
+        with open(path, encoding="utf-8") as _af:
+            return _af.read()
     except Exception:
         return '读图里每一行的文字。只输出 JSON 数组：[{"id":"e3","text":"..."}]'
 
@@ -1520,7 +1752,8 @@ def read_local_prompt() -> str:
 def read_ask_prompt() -> str:
     path = os.path.join(os.path.dirname(PROMPT_PATH), "ask.md")
     try:
-        return open(path, encoding="utf-8").read()
+        with open(path, encoding="utf-8") as _askf:
+            return _askf.read()
     except Exception:
         return "看截图回答问题。只根据看得到的作答，看不到就说看不出来。\n元素：{{ELEMENTS}}\n问题：{{QUESTION}}"
 
@@ -1604,7 +1837,8 @@ def _read_prompt() -> str:
     try:
         m = os.path.getmtime(PROMPT_PATH)
         if _PROMPT_CACHE["mtime"] != m:
-            _PROMPT_CACHE["text"] = open(PROMPT_PATH, encoding="utf-8").read()
+            with open(PROMPT_PATH, encoding="utf-8") as _pf:
+                _PROMPT_CACHE["text"] = _pf.read()
             _PROMPT_CACHE["mtime"] = m
         return _PROMPT_CACHE["text"]
     except Exception:
@@ -2274,8 +2508,25 @@ class Service:
         self.prev_small: np.ndarray | None = None
         self.prev_region: tuple | None = None
         self.ocr = OcrEngine(max_wh_ratio=args.max_wh_ratio) if not args.no_ocr else None
-        self.frames_dir = args.frames_dir
+        global AUTH_TOKEN
+        if not AUTH_TOKEN:
+            AUTH_TOKEN = (getattr(args, "auth_token", "") or os.environ.get("OMNIVISION_AUTH_TOKEN") or "").strip() or secrets.token_hex(32)
+        self.auth_token = AUTH_TOKEN
+        self.data_dir = DATA_ROOT
+        self.allow_cloud = bool(getattr(args, "allow_cloud", False))
+        self.cloud_calls = 0
+        self.frames_base_dir = os.path.normpath(os.path.abspath(args.frames_dir))
+        self.frames_dir = resolve_managed_frames_dir(self.frames_base_dir)
         os.makedirs(self.frames_dir, exist_ok=True)
+        self._frame_saves_since_prune = 0
+        self._last_prune_at = time.time()
+        self.total_frames_pruned = 0
+        self._prune_lock = threading.Lock()
+        try:
+            init_pr = prune_frames_dir(self.frames_dir, legacy_dir=self.frames_base_dir)
+            self.total_frames_pruned += int(init_pr.get("pruned") or 0)
+        except Exception:
+            pass
         self.screen = virtual_screen()
         self.calls = 0
         self.last_look = None
@@ -2350,6 +2601,12 @@ class Service:
     # -- 动作层：定位 → 执行 → 验证
     def _act_once(self, p: dict) -> dict:
         t0 = time.perf_counter()
+        drv_entry = getattr(getattr(self, "companion", None), "driver", None)
+        if drv_entry is not None:
+            if getattr(drv_entry, "_closing", False):
+                return {"ok": False, "error": "DRIVER_CLOSING: sidecar 正在关闭，拒绝新输入"}
+            if drv_entry.emergency_stop_event.is_set():
+                return {"ok": False, "error": "EMERGENCY_STOPPED: vision_action 已被急停锁定，请用户执行 /omnivision reset 解除"}
         action = str(p.get("action") or "").strip().lower()
         if action not in ("click", "double_click", "right_click", "type", "key"):
             return {"ok": False, "error": f"不支持的 action：{action}（click/double_click/right_click/type/key）"}
@@ -2454,32 +2711,48 @@ class Service:
             total = max(1, (th // 4) * (tw // 4))
             return ch, len(ch) / float(total)
 
+        drv = getattr(getattr(self, "companion", None), "driver", None)
+        if drv is not None:
+            if getattr(drv, "_closing", False):
+                return {"ok": False, "error": "DRIVER_CLOSING: sidecar 正在关闭，拒绝新输入"}
+            if drv.emergency_stop_event.is_set():
+                return {"ok": False, "error": "EMERGENCY_STOPPED: vision_action 已被急停锁定，请用户执行 /omnivision reset 解除"}
         during_img = None
         time.sleep(wait_before / 1000.0)
         try:
+            _assert_action_driver_open(drv)
             u = ctypes.windll.user32
             if action == "click":
-                u.SetCursorPos(x, y)
+                _move_cursor_checked(drv, u, x, y)
                 time.sleep(0.03)
-                u.mouse_event(0x0002, 0, 0, 0, 0)  # LEFTDOWN
-                time.sleep(0.08)
-                if verify != "none":
-                    during_img = grab(None)  # 按下瞬间：按钮会显示 :active 反馈
-                u.mouse_event(0x0004, 0, 0, 0, 0)  # LEFTUP
+                handle = _begin_input_down(
+                    drv,
+                    lambda: u.mouse_event(0x0002, 0, 0, 0, 0),  # LEFTDOWN
+                    lambda: u.mouse_event(0x0004, 0, 0, 0, 0),  # LEFTUP
+                )
+                try:
+                    time.sleep(0.08)
+                    if verify != "none":
+                        during_img = grab(None)  # 按下瞬间：按钮会显示 :active 反馈
+                finally:
+                    try:
+                        _finish_input_up(handle)
+                    except Exception as rel_err:
+                        log(f"[warn] vision_action click 释放左键失败：{type(rel_err).__name__}: {rel_err}")
             elif action == "double_click":
-                click_at(x, y, "left", True)
+                click_at(x, y, "left", True, driver=drv)
             elif action == "right_click":
-                click_at(x, y, "right", False)
+                click_at(x, y, "right", False, driver=drv)
             elif action == "type":
                 text = str(p.get("text") or "")
                 if not text:
                     return {"ok": False, "error": "action=type 需要 text"}
                 if x is not None:
-                    click_at(x, y)
+                    click_at(x, y, driver=drv)
                     time.sleep(0.12)
-                send_unicode(text)
+                send_unicode(text, driver=drv)
             elif action == "key":
-                send_keys(str(p.get("key") or ""))
+                send_keys(str(p.get("key") or ""), driver=drv)
         except Exception as e:
             return {"ok": False, "error": f"执行失败：{type(e).__name__}: {e}"}
 
@@ -2537,6 +2810,11 @@ class Service:
     # -- 动作包装：retryOnNoChange 单步重试 + batch 连招
 
     def _act_one(self, p: dict) -> dict:
+        if getattr(self, "companion", None) is not None:
+            if getattr(self.companion.driver, "_closing", False):
+                return {"ok": False, "error": "DRIVER_CLOSING: sidecar 正在关闭，拒绝新输入"}
+            if self.companion.driver.emergency_stop_event.is_set():
+                return {"ok": False, "error": "EMERGENCY_STOPPED: vision_action 已被急停锁定，请用户执行 /omnivision reset 解除"}
         first = self._act_once(p)
         if p.get("retryOnNoChange") is not True or p.get("_retried") is True:
             return first
@@ -2588,6 +2866,15 @@ class Service:
         done = []
         failed_at = None
         for i, step in enumerate(steps):
+            if getattr(self, "companion", None) is not None:
+                if getattr(self.companion.driver, "_closing", False):
+                    done.append({"index": i, "action": None, "ok": False, "changed": False, "error": "DRIVER_CLOSING: sidecar 正在关闭，连招中止"})
+                    failed_at = i
+                    break
+                if self.companion.driver.emergency_stop_event.is_set():
+                    done.append({"index": i, "action": None, "ok": False, "changed": False, "error": "EMERGENCY_STOPPED: 急停已触发，连招中止"})
+                    failed_at = i
+                    break
             if not isinstance(step, dict):
                 done.append({"index": i, "action": None, "ok": False, "changed": False, "error": "步骤不是对象"})
                 failed_at = i
@@ -2714,11 +3001,27 @@ class Service:
             return (int(region["x"]), int(region["y"]), int(region["w"]), int(region["h"]))
         raise ValueError(f"region 无法识别：{region!r}")
 
+    def maybe_prune_frames(self, force: bool = False) -> dict | None:
+        with self._prune_lock:
+            self._frame_saves_since_prune += 1
+            now = time.time()
+            if not force and self._frame_saves_since_prune < 20 and (now - self._last_prune_at) < 300.0:
+                return None
+            self._frame_saves_since_prune = 0
+            self._last_prune_at = now
+        try:
+            res = prune_frames_dir(self.frames_dir, legacy_dir=self.frames_base_dir)
+            self.total_frames_pruned += int(res.get("pruned") or 0)
+            return res
+        except Exception:
+            return None
+
     def save_frame(self, img: Image.Image, tag: str = "") -> str:
         ts = time.strftime("%Y%m%d-%H%M%S") + f"_{int(time.time() * 1000) % 1000:03d}"
         name = f"{ts}{('_' + tag) if tag else ''}.jpg"
         path = os.path.join(self.frames_dir, name)
         img.save(path, "JPEG", quality=72)
+        self.maybe_prune_frames(force=False)
         return path.replace("\\", "/")
 
     # -- 图标层：优先 OmniParser ONNX，模型缺失/报错才退 OpenCV（不做并集，避免把准的招牌弄脏）
@@ -2772,6 +3075,10 @@ class Service:
 
     # -- 主入口
     def look(self, p: dict) -> dict:
+        out, _small = self._look_with_small(p)
+        return out
+
+    def _look_with_small(self, p: dict) -> tuple[dict, np.ndarray]:
         t0 = time.perf_counter()
         self.calls += 1
         region = self.resolve(p.get("region"))
@@ -2781,6 +3088,7 @@ class Service:
         max_n = int(p.get("maxElements", 60))
         min_score = float(p.get("minScore", 0.5))
         hint = p.get("sceneHint") or None
+        force_refresh = bool(p.get("force") or p.get("noCache") or p.get("bypassCache"))
 
         tg = time.perf_counter()
         img = grab(region)
@@ -2792,7 +3100,7 @@ class Service:
         changes = block_changes(self.prev_small if self.prev_region == region else None, small, region)
         self.prev_small, self.prev_region = small, region
 
-        hit = self.cache.find(h, genre)
+        hit = None if (force_refresh or bool(changes)) else self.cache.find(h, genre, cur_small=small, region=region)
         if hit:
             payload = hit["payload"]
             els = to_elements(payload["raw"], region, max_n, min_score)
@@ -2814,12 +3122,15 @@ class Service:
             if p.get("markIds") and out.get("frame"):
                 out["markedFrame"] = self.mark_frame(out["frame"], els, (region[0], region[1]))
             self.last_look = out
-            return out
+            return out, small
 
         raw: list[dict] = []
         timings: dict = {}
         if use_ocr:
-            raw, timings = self.ocr.run(img)
+            try:
+                raw, timings = self.ocr.run(img, force=(force_refresh or bool(changes)))
+            except TypeError:
+                raw, timings = self.ocr.run(img)
         if use_icons:
             icons, ic_meta = self.icons_for(img, raw, str(p.get("iconEngine") or "auto"))
             timings.update(ic_meta)
@@ -2829,7 +3140,7 @@ class Service:
         scene = detect_scene(els, hint, (self.screen[2], self.screen[3]), tuple(region) == tuple(self.screen))
         frame = self.save_frame(img) if save_frame else ""
         payload = {"raw": raw, "scene": scene, "frame": frame, "rawCount": len(raw)}
-        self.cache.put(h, genre, payload)
+        self.cache.put(h, genre, payload, small=small)
         out = {
             "ok": True,
             "scene": scene,
@@ -2837,32 +3148,48 @@ class Service:
             "changes": changes[:12],
             "frame": frame,
             "cached": False,
+            "forced": force_refresh,
             "elapsedMs": round((time.perf_counter() - t0) * 1000, 1),
             "region": list(region),
             "screen": [self.screen[2], self.screen[3]],
             "hash": h,
-            "stats": {"grabMs": grab_ms, **timings, "rawCount": len(raw)},
+            "stats": {"grabMs": grab_ms, **timings, "rawCount": len(raw), **({"forced": True} if force_refresh else {})},
         }
         self._cache_elements("look", els, str(p.get("region") or "full"))
         if p.get("markIds") and out.get("frame"):
             out["markedFrame"] = self.mark_frame(out["frame"], els, (region[0], region[1]))
         self.last_look = out
-        return out
+        return out, small
 
     # -- 用已有截图「看」：不截屏，直接 OCR 这张图（复核历史帧 / 无屏幕权限时用）
-    def look_frame(self, path: str, max_n: int, min_score: float, use_ocr: bool, use_icons: bool) -> dict:
+    def look_frame(
+        self, path: str, max_n: int, min_score: float, use_ocr: bool, use_icons: bool, icon_engine: str = "auto", force: bool = False
+    ) -> dict:
+        out, _small = self._look_frame_with_small(path, max_n, min_score, use_ocr, use_icons, icon_engine=icon_engine, force=force)
+        return out
+
+    def _look_frame_with_small(
+        self, path: str, max_n: int, min_score: float, use_ocr: bool, use_icons: bool, icon_engine: str = "auto", force: bool = False
+    ) -> tuple[dict, np.ndarray]:
         if not os.path.exists(path):
             raise ValueError(f"截图不存在：{path}")
         self.calls += 1
         img = Image.open(path)
-        raw, timings = (self.ocr.run(img) if (use_ocr and self.ocr is not None) else ([], {}))
+        if use_ocr and self.ocr is not None:
+            try:
+                raw, timings = self.ocr.run(img, force=force)
+            except TypeError:
+                raw, timings = self.ocr.run(img)
+        else:
+            raw, timings = ([], {})
         if use_icons:
-            icons, ic_meta = self.icons_for(img, raw, str(p.get("iconEngine") or "auto"))
+            icons, ic_meta = self.icons_for(img, raw, str(icon_engine or "auto"))
             timings.update(ic_meta)
             raw, bm = blend_icons(raw, icons)
             timings.update(bm)
         region = (0, 0, img.size[0], img.size[1])
         els = to_elements(raw, region, max_n, min_score)
+        small = small_gray(img)
         return {
             "ok": True,
             "scene": detect_scene(els, None, (img.size[0], img.size[1]), True),
@@ -2870,12 +3197,13 @@ class Service:
             "changes": [],
             "frame": path.replace("\\", "/"),
             "cached": False,
+            "forced": bool(force),
             "elapsedMs": 0,
             "region": list(region),
             "screen": [img.size[0], img.size[1]],
-            "hash": dhash(small_gray(img)),
+            "hash": dhash(small),
             "stats": {"rawCount": len(raw), **timings, "fromFrame": True},
-        }
+        }, small
 
     # -- UIA：结构层（纯本机、零模型），无树时回退 OCR
     def _uia_targets(self, region_spec: str) -> list[int]:
@@ -3091,6 +3419,11 @@ class Service:
         self.last_understand = out
         return out
 
+    def _cloud_allowed_for(self, p: dict) -> bool:
+        if "_hostAllowCloud" in p and isinstance(p["_hostAllowCloud"], bool):
+            return p["_hostAllowCloud"]
+        return bool(self.allow_cloud)
+
     def ask(self, p: dict, question: str) -> dict:
         t0 = time.perf_counter()
         max_n = int(p.get("maxElements", 40))
@@ -3102,19 +3435,34 @@ class Service:
         model = (p.get("model") or self.model or LLM_DEFAULT_MODEL).strip()
 
         explicit = str(p.get("backend") or "").strip().lower()
+        if not self._cloud_allowed_for(p):
+            return self._ask_refuse(
+                "off",
+                "云端识图未开启（插件配置 allowCloud=false），已拒绝发送截图。请用户在插件设置或 cordis.patch.yml 中手动开启 allowCloud: true，任何工具不可修改。",
+                t0,
+                question,
+            )
         key, key_src = load_dashscope_key()
         if explicit in ("local", "off"):
-            return self._ask_refuse(explicit, "问答只支持 cloud：本地 3B 看缩略图不可靠，off 模式不联网。请显式传 backend:\"cloud\"。", t0, question)
+            return self._ask_refuse(
+                explicit,
+                "问答仅在用户已开启 allowCloud=true 且使用云端后端时可用；当前请求为 local/off，已拒绝。",
+                t0,
+                question,
+            )
         if not key:
             return self._ask_refuse("cloud", f"问答需要云端模型，但没找到 DASHSCOPE_API_KEY（{key_src}）。", t0, question)
 
+        force_refresh = bool(p.get("force") or p.get("noCache") or p.get("bypassCache"))
         frame_path = p.get("frame")
         if frame_path:
-            look = self.look_frame(str(frame_path), max_n, min_score, use_ocr, use_icons)
+            look, cur_small = self._look_frame_with_small(
+                str(frame_path), max_n, min_score, use_ocr, use_icons, str(p.get("iconEngine") or "auto"), force=force_refresh
+            )
             region = tuple(look["region"])
             region_key = ("frame", os.path.abspath(str(frame_path)))
         else:
-            look = self.look({**p, "saveFrame": True})
+            look, cur_small = self._look_with_small({**p, "saveFrame": True})
             region = tuple(look.get("region") or (0, 0, 0, 0))
             region_key = region
         els = look.get("elements") or []
@@ -3133,9 +3481,10 @@ class Service:
             "screen": [self.screen[2], self.screen[3]],
             "refused": False,
             "degraded": False,
+            "forced": force_refresh,
         }
 
-        hit = self.sem_cache.find(h, genre)
+        hit = None if force_refresh else self.sem_cache.find(h, genre, cur_small=cur_small, region=region)
         if hit:
             base.update(
                 {
@@ -3154,11 +3503,12 @@ class Service:
             prompt = build_ask_prompt(question, els)
             b64, tw, th = make_thumbnail(look.get("frame") or "", max_w=thumb_w)
             self.llm_calls += 1
+            self.cloud_calls += 1
             _raw, resp = call_llm(prompt, b64, model, timeout=timeout)
             answer = (resp["content"] or "").strip()
             if not answer:
                 raise RuntimeError("模型返回空回答")
-            self.sem_cache.put(h, genre, {"answer": answer, "scene": look.get("scene"), "summary": ""})
+            self.sem_cache.put(h, genre, {"answer": answer, "scene": look.get("scene"), "summary": ""}, small=cur_small)
             base.update(
                 {
                     "answer": answer[:800],
@@ -3204,13 +3554,16 @@ class Service:
         timeout = float(p.get("timeoutS", 90) or 90)
         thumb_w = max(480, min(2560, int(p.get("thumbWidth", 1024) or 1024)))
 
+        force_refresh = bool(p.get("force") or p.get("noCache") or p.get("bypassCache"))
         frame_path = p.get("frame")
         if frame_path:
-            look = self.look_frame(str(frame_path), max_n, min_score, use_ocr, use_icons)
+            look, cur_small = self._look_frame_with_small(
+                str(frame_path), max_n, min_score, use_ocr, use_icons, str(p.get("iconEngine") or "auto"), force=force_refresh
+            )
             region = tuple(look["region"])
             region_key = ("frame", os.path.abspath(str(frame_path)))
         else:
-            look = self.look({**p, "saveFrame": True})
+            look, cur_small = self._look_with_small({**p, "saveFrame": True})
             region = tuple(look.get("region") or (0, 0, 0, 0))
             region_key = region
         els = look.get("elements") or []
@@ -3228,9 +3581,10 @@ class Service:
             "screen": [self.screen[2], self.screen[3]],
             "model": model,
             "degraded": False,
+            "forced": force_refresh,
         }
 
-        hit = self.sem_cache.find(h, genre)
+        hit = None if force_refresh else self.sem_cache.find(h, genre, cur_small=cur_small, region=region)
         if hit:
             sem = hit["payload"]
             apply_semantic(els, sem)
@@ -3254,11 +3608,29 @@ class Service:
             b64, tw, th = make_thumbnail(look.get("frame") or "", max_w=thumb_w)
 
             backend_pref = backend_choice(p)
-            chain = {
-                "local": ["local", "cloud", "off"],
+            cloud_ok = self._cloud_allowed_for(p)
+            if not cloud_ok and backend_pref == "cloud":
+                base.update(
+                    {
+                        "backend": "off",
+                        "cached": False,
+                        "degraded": True,
+                        "attempts": [{"backend": "cloud", "error": "CLOUD_DISABLED: allowCloud=false"}],
+                        "error": "云端识图未开启（插件配置 allowCloud=false），已拒绝发送截图。请用户在插件设置或 cordis.patch.yml 中手动开启 allowCloud: true。",
+                        "usage": None,
+                        "latencyMs": None,
+                        "elapsedMs": round((time.perf_counter() - t0) * 1000, 1),
+                    }
+                )
+                self.last_understand = base
+                return base
+            allow_cloud_fb = (p.get("allowCloudFallback") is True) and cloud_ok
+            raw_chain = {
+                "local": ["local", "cloud", "off"] if allow_cloud_fb else ["local", "off"],
                 "cloud": ["cloud", "local", "off"],
                 "off": ["off"],
             }[backend_pref]
+            chain = [b for b in raw_chain if (b != "cloud" or cloud_ok)] or ["off"]
             attempts: list[dict] = []
             used = None
             resp = None
@@ -3293,6 +3665,9 @@ class Service:
                             fixes.append({"id": eid, "label": txt, "confident": True})
                         parsed = {"scene": "", "summary": "", "elements": fixes}
                     else:
+                        if not self._cloud_allowed_for(p):
+                            raise RuntimeError("CLOUD_DISABLED: allowCloud=false")
+                        self.cloud_calls += 1
                         _raw, resp = call_llm(prompt, b64, model, timeout=timeout)
                         parsed = extract_json(resp["content"])
                     sem = {
@@ -3327,7 +3702,7 @@ class Service:
             if sem["scene"] not in SCENES:
                 sem["scene"] = base["scene"]
             apply_semantic(els, sem)
-            self.sem_cache.put(h, genre, sem)
+            self.sem_cache.put(h, genre, sem, small=cur_small)
             base.update(
                 {
                     "backend": used,
@@ -3362,8 +3737,9 @@ class Service:
             self.last_understand = base
             return base
 
-    def health(self) -> dict:
+    def health(self, allow_cloud_override: bool | None = None) -> dict:
         key, key_src = load_dashscope_key()
+        eff_allow_cloud = self.allow_cloud if allow_cloud_override is None else bool(allow_cloud_override)
         return {
             "ok": True,
             "screen": [self.screen[2], self.screen[3]],
@@ -3376,12 +3752,16 @@ class Service:
             "usage": usage_budget(),
             "onnx": {"threads": onnx_threads(), "source": onnx_thread_source(), "cpuCount": os.cpu_count()},
             "cache": {"size": len(self.cache.items), "cap": self.cache.cap, "hits": self.cache.hits, "misses": self.cache.misses},
+            "allowCloud": eff_allow_cloud,
+            "cloudCalls": self.cloud_calls,
             "semantic": {
-                "backend": backend_choice({}),
+                "backend": ("off" if (backend_choice({}) == "cloud" and not eff_allow_cloud) else backend_choice({})),
+                "allowCloud": eff_allow_cloud,
                 "model": self.model,
                 "keySource": key_src,
                 "keyPresent": bool(key),
                 "calls": self.llm_calls,
+                "cloudCalls": self.cloud_calls,
                 "errors": self.llm_errors,
                 "local": {
                     "endpoint": local_endpoint(),
@@ -3400,6 +3780,12 @@ class Service:
             },
             "calls": self.calls,
             "uptimeS": round(time.time() - self.started, 1),
+            "authEnabled": bool(self.auth_token),
+            "frames": {
+                "maxFiles": FRAME_MAX_FILES_DEFAULT,
+                "ttlHours": FRAME_TTL_HOURS_DEFAULT,
+                "totalPruned": self.total_frames_pruned,
+            },
             "companion": self.companion.status(),
             "framesDir": self.frames_dir.replace("\\", "/"),
         }
@@ -3416,13 +3802,46 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # 静音，避免刷爆 stderr
         return
 
-    def _send(self, obj: dict, code: int = 200) -> None:
+    def _send(self, obj: dict, code: int = 200, extra_headers: dict[str, str] | None = None) -> None:
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("content-type", "application/json; charset=utf-8")
         self.send_header("content-length", str(len(body)))
+        self.send_header("cache-control", "no-store")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
+
+    def _require_auth(self) -> bool:
+        expected = getattr(SERVICE, "auth_token", "") or AUTH_TOKEN
+        if not expected:
+            return True
+        auth_hdr = str(self.headers.get("authorization") or "").strip()
+        provided = ""
+        if auth_hdr.lower().startswith("bearer "):
+            provided = auth_hdr[7:].strip()
+        if not provided:
+            provided = str(self.headers.get("x-omnivision-token") or "").strip()
+        if provided and hmac.compare_digest(provided, expected):
+            return True
+        try:
+            clen = int(self.headers.get("content-length") or 0)
+            if 0 < clen <= 65536:
+                self.rfile.read(clen)
+        except Exception:
+            pass
+        self._send(
+            {"ok": False, "error": "UNAUTHORIZED: missing or invalid auth token"},
+            code=401,
+            extra_headers={"www-authenticate": "Bearer"},
+        )
+        return False
+
+    def do_OPTIONS(self):
+        # Cross-origin preflight disabled: sidecar is private to host.js with Bearer auth
+        return self._send({"ok": False, "error": "CORS preflight not allowed"}, code=405)
 
     def _body(self) -> dict:
         n = int(self.headers.get("content-length") or 0)
@@ -3431,11 +3850,15 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(n).decode("utf-8"))
 
     def do_GET(self):
+        if not self._require_auth():
+            return
         try:
             parsed = urllib.parse.urlparse(self.path)
             qs = urllib.parse.parse_qs(parsed.query)
             if self.path.startswith("/health"):
-                return self._send(SERVICE.health())
+                hdr_c = str(self.headers.get("x-omnivision-allow-cloud") or "").strip().lower()
+                ov_c = True if hdr_c in ("1", "true", "yes") else (False if hdr_c in ("0", "false", "no") else None)
+                return self._send(SERVICE.health(allow_cloud_override=ov_c))
             if parsed.path == "/watch/status":
                 return self._send(SERVICE.watch_status())
             if parsed.path == "/latest":
@@ -3464,16 +3887,39 @@ class Handler(BaseHTTPRequestHandler):
                 )
             if parsed.path == "/companion/reflex/presets":
                 return self._send(SERVICE.companion.reflex_command("list"))
+            if parsed.path == "/companion/tts/presets":
+                return self._send(SERVICE.companion.tts_command("list"))
+            if parsed.path == "/companion/tts/status":
+                return self._send(SERVICE.companion.tts_command("status"))
+            if parsed.path == "/companion/ptt/status":
+                return self._send(SERVICE.companion.ptt_command("status"))
+            if parsed.path == "/companion/gamepad/status":
+                return self._send(SERVICE.companion.gamepad_act({"action": "status"}))
+            if parsed.path == "/companion/danmaku/events":
+                return self._send(
+                    SERVICE.companion.poll_danmaku(
+                        after=int((qs.get("after") or ["0"])[0]),
+                        limit=int((qs.get("limit") or ["10"])[0]),
+                    )
+                )
             return self._send({"ok": False, "error": f"no route {self.path}"}, 404)
         except Exception as e:
             return self._send({"ok": False, "error": f"{type(e).__name__}: {e}"}, 500)
 
     def do_POST(self):
+        if not self._require_auth():
+            return
         try:
             body = self._body()
             if self.path.startswith("/look"):
                 return self._send(SERVICE.look(body))
             if self.path.startswith("/understand"):
+                body.pop("_hostAllowCloud", None)
+                hdr_cloud = str(self.headers.get("x-omnivision-allow-cloud") or "").strip().lower()
+                if hdr_cloud in ("0", "false", "no"):
+                    body["_hostAllowCloud"] = False
+                elif hdr_cloud in ("1", "true", "yes"):
+                    body["_hostAllowCloud"] = True
                 return self._send(SERVICE.understand(body))
             if self.path.startswith("/ui_tree"):
                 return self._send(SERVICE.ui_tree(body))
@@ -3519,16 +3965,49 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(
                     SERVICE.companion.barge_in(
                         action=str(body.get("action") or "pause"),
-                        duration_s=float(body.get("durationS") or 20.0),
+                        duration_s=float(20.0 if body.get("durationS") is None else body.get("durationS")),
                     )
                 )
+            if self.path.startswith("/companion/gamepad/act"):
+                return self._send(SERVICE.companion.gamepad_act(body))
+            if self.path.startswith("/shutdown"):
+                self._send({"ok": True, "shuttingDown": True})
+                threading.Thread(target=_graceful_shutdown, args=("http-shutdown",), daemon=True).start()
+                return
             if self.path.startswith("/companion/game/act"):
                 return self._send(SERVICE.companion.game_act(body))
             if self.path.startswith("/companion/reflex/"):
                 op = self.path.split("/companion/reflex/", 1)[1].split("?", 1)[0].strip("/")
                 return self._send(SERVICE.companion.reflex_command(op, body))
+            if self.path.startswith("/companion/tts/"):
+                op = self.path.split("/companion/tts/", 1)[1].split("?", 1)[0].strip("/")
+                return self._send(SERVICE.companion.tts_command(op, body))
+            if self.path.startswith("/companion/ptt/"):
+                op = self.path.split("/companion/ptt/", 1)[1].split("?", 1)[0].strip("/")
+                return self._send(SERVICE.companion.ptt_command(op, body))
+            if self.path.startswith("/companion/danmaku/push"):
+                return self._send(
+                    SERVICE.companion.push_danmaku(
+                        text=str(body.get("text") or ""),
+                        source=str(body.get("source") or "assistant"),
+                        color=str(body.get("color") or ""),
+                    )
+                )
+            if self.path.startswith("/companion/danmaku/events"):
+                return self._send(
+                    SERVICE.companion.poll_danmaku(
+                        after=int(body.get("after") or 0),
+                        limit=int(body.get("limit") or 10),
+                    )
+                )
             if self.path.startswith("/ocr_crop"):
                 return self._send(SERVICE.companion.ocr_crop(body))
+            if self.path.startswith("/frames/prune"):
+                max_f = int(body.get("maxFiles") or FRAME_MAX_FILES_DEFAULT)
+                ttl_h = float(FRAME_TTL_HOURS_DEFAULT if body.get("ttlHours") is None else body.get("ttlHours"))
+                res = prune_frames_dir(SERVICE.frames_dir, max_files=max_f, max_age_hours=ttl_h, legacy_dir=SERVICE.frames_base_dir)
+                SERVICE.total_frames_pruned += int(res.get("pruned") or 0)
+                return self._send(res)
             if self.path.startswith("/frame"):
                 region = SERVICE.resolve(body.get("region"))
                 img = grab(region)
@@ -3540,6 +4019,142 @@ class Handler(BaseHTTPRequestHandler):
             return self._send({"ok": False, "error": f"{type(e).__name__}: {e}"}, 500)
 
 
+_SHUTDOWN_LOCK = threading.Lock()
+_SHUTDOWN_DONE = False
+_ACTIVE_SERVER: ThreadingHTTPServer | None = None
+
+
+def _cleanup_resources() -> None:
+    """Stop F12 monitor, release all keyboard/gamepad held inputs, and close companion threads."""
+    svc = SERVICE
+    if svc is not None:
+        try:
+            svc.companion.close()
+        except Exception:
+            pass
+        try:
+            svc.watcher.stop()
+        except Exception:
+            pass
+
+
+def _graceful_shutdown(reason: str = "shutdown") -> None:
+    """Idempotent immediate cleanup + guaranteed process exit (even if stderr pipe is broken)."""
+    global _SHUTDOWN_DONE
+    with _SHUTDOWN_LOCK:
+        if _SHUTDOWN_DONE:
+            return
+        _SHUTDOWN_DONE = True
+    try:
+        try:
+            _cleanup_resources()
+        except Exception:
+            pass
+        srv = _ACTIVE_SERVER
+        if srv is not None:
+            try:
+                srv.server_close()
+            except Exception:
+                pass
+        log(f"shutting down sidecar ({reason}) pid={os.getpid()}")
+    finally:
+        os._exit(0)
+
+
+def _is_stdin_pipe() -> bool:
+    """Return True ONLY when stdin is a genuine host-owned pipe (never a TTY, /dev/null, NUL, or regular file).
+    Prevents manual CLI launches from instant-exiting even if --watch-stdin is accidentally passed."""
+    st_in = sys.stdin
+    if st_in is None or getattr(st_in, "closed", True):
+        return False
+    try:
+        if st_in.isatty():
+            return False
+    except Exception:
+        return False
+    try:
+        fd = st_in.fileno()
+    except Exception:
+        return False
+    if os.name == "nt":
+        try:
+            import msvcrt  # type: ignore
+
+            handle = msvcrt.get_osfhandle(fd)
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            FILE_TYPE_PIPE = 0x0003
+            return int(kernel32.GetFileType(ctypes.c_void_p(handle))) == FILE_TYPE_PIPE
+        except Exception:
+            return False
+    try:
+        mode = os.fstat(fd).st_mode
+        return stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)
+    except Exception:
+        return False
+
+
+def _start_parent_watchdogs(parent_pid: int, watch_stdin: bool) -> dict[str, bool]:
+    """Exit cleanly the moment the parent DSH host exits or is force-killed (taskkill /F / SIGKILL).
+    Gracefully degrades --watch-stdin when stdin is not a pipe (e.g. manual terminal launch)."""
+    active = {"stdin": False, "parentPid": False}
+    if watch_stdin:
+        if _is_stdin_pipe():
+            def _stdin_watcher() -> None:
+                try:
+                    buf = sys.stdin.buffer if hasattr(sys.stdin, "buffer") else sys.stdin
+                    while True:
+                        chunk = buf.read(1)
+                        if not chunk:
+                            break
+                except Exception:
+                    pass
+                _graceful_shutdown("stdin-eof")
+
+            threading.Thread(target=_stdin_watcher, name="omnivision-stdin-watch", daemon=True).start()
+            active["stdin"] = True
+        else:
+            log("--watch-stdin requested but stdin is not a pipe (manual/detached launch); degrading gracefully")
+
+    if parent_pid and int(parent_pid) > 0:
+        pid = int(parent_pid)
+
+        def _pid_watcher() -> None:
+            if os.name == "nt":
+                try:
+                    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                    SYNCHRONIZE = 0x00100000
+                    INFINITE = 0xFFFFFFFF
+                    h = kernel32.OpenProcess(SYNCHRONIZE, False, pid)
+                    if not h:
+                        _graceful_shutdown(f"parent-pid-{pid}-gone")
+                        return
+                    try:
+                        kernel32.WaitForSingleObject(h, INFINITE)
+                    finally:
+                        kernel32.CloseHandle(h)
+                    _graceful_shutdown(f"parent-pid-{pid}-exited")
+                except Exception as e:
+                    log(f"parent-pid watcher error: {e}")
+            else:
+                while True:
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        _graceful_shutdown(f"parent-pid-{pid}-exited")
+                        return
+                    except PermissionError:
+                        pass
+                    except Exception:
+                        _graceful_shutdown(f"parent-pid-{pid}-gone")
+                        return
+                    time.sleep(0.15)
+
+        threading.Thread(target=_pid_watcher, name="omnivision-parent-watch", daemon=True).start()
+        active["parentPid"] = True
+
+    return active
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=0, help="0=随机端口（推荐），宿主从 stdout 第一行读端口")
@@ -3549,9 +4164,14 @@ def main() -> None:
     ap.add_argument("--cache-size", type=int, default=48)
     ap.add_argument("--no-ocr", action="store_true", help="只做差分/指纹，不加载 OCR（排查用）")
     ap.add_argument("--profile", default="", help="性能档位：energy / standard / performance")
+    ap.add_argument("--auth-token", default="", help="本地 HTTP 鉴权 Bearer Token（默认自动随机生成 32 字节 hex）")
+    ap.add_argument("--allow-cloud", action="store_true", help="显式允许云端多模态请求（默认关闭，仅由用户插件配置控制）")
+    ap.add_argument("--parent-pid", type=int, default=0, help="宿主进程 PID；宿主退出或被强杀时 sidecar 自动清理并退出")
+    ap.add_argument("--watch-stdin", action="store_true", help="监听 stdin 管道 EOF（仅 stdin 为管道时启用，手工终端启动自动降级不自杀）")
     args = ap.parse_args()
 
-    global DATA_ROOT, PROFILE
+    global DATA_ROOT, PROFILE, AUTH_TOKEN, SERVICE, _ACTIVE_SERVER
+    AUTH_TOKEN = (args.auth_token or os.environ.get("OMNIVISION_AUTH_TOKEN") or "").strip() or secrets.token_hex(32)
     if args.profile:
         PROF = args.profile.strip().lower()
         if PROF in ("energy", "standard", "performance"):
@@ -3563,17 +4183,32 @@ def main() -> None:
     os.makedirs(DATA_ROOT, exist_ok=True)
 
     dpi_aware()
-    global SERVICE
     t0 = time.perf_counter()
     SERVICE = Service(args)
     boot_ms = round((time.perf_counter() - t0) * 1000, 1)
 
+    atexit.register(_cleanup_resources)
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig_obj = getattr(signal, sig_name, None)
+        if sig_obj is not None:
+            try:
+                signal.signal(sig_obj, lambda _s, _f, n=sig_name: _graceful_shutdown(n))
+            except Exception:
+                pass
+
     srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    _ACTIVE_SERVER = srv
     port = srv.server_address[1]
+    wd_state = _start_parent_watchdogs(args.parent_pid, args.watch_stdin)
+
     sys.stdout.write(
         json.dumps(
             {
                 "port": port,
+                "pid": os.getpid(),
+                "token": AUTH_TOKEN,
+                "emergencyStopped": bool(SERVICE.companion.driver.emergency_stop_event.is_set()),
+                "watchdogs": wd_state,
                 "screen": [SERVICE.screen[2], SERVICE.screen[3]],
                 "bootMs": boot_ms,
                 "codeMtime": round(os.path.getmtime(__file__), 1),
@@ -3583,12 +4218,13 @@ def main() -> None:
         + "\n"
     )
     sys.stdout.flush()
-    log(f"ready on 127.0.0.1:{port} screen={SERVICE.screen} boot={boot_ms}ms")
+    log(f"ready on 127.0.0.1:{port} pid={os.getpid()} parentPid={args.parent_pid} watchdogs={wd_state} screen={SERVICE.screen} boot={boot_ms}ms")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        _cleanup_resources()
         srv.server_close()
 
 

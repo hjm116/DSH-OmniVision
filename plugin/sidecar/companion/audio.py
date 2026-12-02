@@ -119,9 +119,11 @@ class SystemAudioListener:
 
     def _init_asr(self, model_dir: str = "") -> str:
         # 1) Prefer sherpa-onnx SenseVoiceSmall (fast on CPU, strong Chinese/English mix)
+        sv_found = False
         if sherpa_onnx is not None:
             model_onnx, tokens_txt = self._find_sensevoice_files(model_dir=model_dir)
             if model_onnx and tokens_txt:
+                sv_found = True
                 try:
                     self._recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
                         model=model_onnx,
@@ -132,25 +134,38 @@ class SystemAudioListener:
                     )
                     self.asr_engine = "sherpa-sensevoice"
                     self.asr_model_path = model_onnx
+                    self.last_error = ""
                     return self.asr_engine
                 except Exception as e:
                     self.last_error = f"sherpa init failed: {e}"
-        # 2) Fallback to faster-whisper (default small -> base -> tiny)
+        # 2) Fallback to faster-whisper ONLY from local cache (never hang 20s downloading from HuggingFace
+        #    during /companion/mode unless user explicitly sets OMNIVISION_WHISPER_ALLOW_DOWNLOAD=1)
         if WhisperModel is not None:
             req_model = os.environ.get("OMNIVISION_WHISPER_MODEL", "").strip()
             device = os.environ.get("OMNIVISION_WHISPER_DEVICE", "cpu").strip() or "cpu"
             compute = os.environ.get("OMNIVISION_WHISPER_COMPUTE", "int8").strip() or "int8"
+            allow_dl = os.environ.get("OMNIVISION_WHISPER_ALLOW_DOWNLOAD", "").strip() == "1"
             order = [req_model] if req_model else ["small", "base", "tiny"]
             for name in order:
                 try:
-                    self._whisper = WhisperModel(name, device=device, compute_type=compute)
+                    if allow_dl or os.path.isdir(name):
+                        self._whisper = WhisperModel(name, device=device, compute_type=compute)
+                    else:
+                        self._whisper = WhisperModel(name, device=device, compute_type=compute, local_files_only=True)
                     self.asr_engine = f"faster-whisper-{name}"
                     self.asr_model_path = name
+                    self.last_error = ""
                     return self.asr_engine
                 except Exception as e:
-                    self.last_error = f"whisper({name}) init failed: {e}"
+                    self.last_error = f"whisper({name}) local-only skipped: {e}"
         self.asr_engine = "vad-only"
         self.asr_model_path = ""
+        if not sv_found and not self.last_error:
+            expected_dir = os.path.join(self.data_dir, "models", "sense-voice")
+            self.last_error = (
+                f"未在 {expected_dir} 找到 SenseVoiceSmall 模型，已快速降级为 vad-only（不阻塞切换模式；"
+                "如需语音转写请运行 install.ps1 -InstallCompanionExtras 或设置 OMNIVISION_SENSEVOICE_DIR）"
+            )
         return self.asr_engine
 
     def _transcribe_16k(self, pcm_f32: np.ndarray) -> str:
@@ -174,6 +189,12 @@ class SystemAudioListener:
             segs, _ = self._whisper.transcribe(pcm_f32, **kwargs)
             return " ".join(s.text.strip() for s in segs if s.text and s.text.strip()).strip()
         return ""
+
+    def transcribe_external_16k(self, pcm_f32: np.ndarray) -> str:
+        """Thread-safe ASR entry point shared with PushToTalkEngine (lazy-inits SenseVoice/Whisper)."""
+        if self._recognizer is None and self._whisper is None:
+            self._init_asr()
+        return self._transcribe_16k(pcm_f32)
 
     @staticmethod
     def _resample_to_16k_mono(raw: bytes, channels: int, rate: int) -> np.ndarray:

@@ -24,7 +24,8 @@ param(
   [string]$VenvDir = '',
   [string]$PluginDir = '',
   [switch]$InstallCompanionExtras,
-  [switch]$SkipSenseVoiceModel
+  [switch]$SkipSenseVoiceModel,
+  [switch]$InstallGamepad
 )
 
 $ErrorActionPreference = 'Stop'
@@ -134,7 +135,11 @@ New-Item -ItemType Directory (Join-Path $DataDir 'models\rapidocr') -Force | Out
 New-Item -ItemType Directory (Join-Path $DataDir 'frames') -Force | Out-Null
 New-Item -ItemType Directory (Join-Path $DataDir 'logs') -Force | Out-Null
 
-Copy-Item (Join-Path $here 'models\omniparser-icon\*') (Join-Path $DataDir 'models\omniparser-icon') -Force
+if (Test-Path (Join-Path $here 'models\omniparser-icon\model.onnx')) {
+  Copy-Item (Join-Path $here 'models\omniparser-icon\*') (Join-Path $DataDir 'models\omniparser-icon') -Force
+} else {
+  Info "未包含可选 AGPL 图标模型（models\omniparser-icon），图标检测将自动回退 OpenCV 轮廓模式"
+}
 Copy-Item (Join-Path $here 'models\rapidocr\*.onnx') (Join-Path $DataDir 'models\rapidocr') -Force
 if (Test-Path (Join-Path $here 'presets')) {
   $dstPresets = Join-Path $DataDir 'presets'
@@ -168,11 +173,11 @@ if ($LASTEXITCODE -ne 0) {
   Fail "装 Python 依赖失败。要么网络不通（重试即可），要么用 -Wheelhouse 指定离线 wheel 目录。"
 }
 if ($InstallCompanionExtras) {
-  Info "按需逐个安装伴侣扩展依赖：dxcam / pyaudiowpatch / sherpa-onnx（单个失败不影响其余安装）"
+  Info "按需逐个安装伴侣扩展依赖：dxcam / pyaudiowpatch / sherpa-onnx / edge-tts（单个失败不影响其余安装）"
   $prevEap = $ErrorActionPreference
   $ErrorActionPreference = 'Continue'
   try {
-    foreach ($pkgName in @('dxcam', 'pyaudiowpatch', 'sherpa-onnx')) {
+    foreach ($pkgName in @('dxcam', 'pyaudiowpatch', 'sherpa-onnx', 'edge-tts')) {
       $extraArgs = @('-m', 'pip', 'install', '--disable-pip-version-check', $pkgName)
       if ($Wheelhouse) { $extraArgs += @('--no-index', '--find-links', $Wheelhouse) }
       else { $extraArgs += @('-i', 'https://pypi.tuna.tsinghua.edu.cn/simple') }
@@ -221,6 +226,25 @@ if ($InstallCompanionExtras) {
     }
   } finally {
     $ErrorActionPreference = $prevEap
+  }
+}
+if ($InstallGamepad) {
+  Info "按需安装虚拟 Xbox 手柄 Python 绑定：vgamepad>=0.1.0（MIT）；本脚本【不会】自动下载或安装 ViGEmBus 内核驱动"
+  Write-Host "  [说明] 如需真手柄输出（dryRun: false），请自行决定是否安装 ViGEmBus v1.22.0（BSD-3-Clause，注意：上游 Nefarius 已归档停更，新版 Windows 兼容性需实机自测）。" -ForegroundColor Yellow
+  $prevEapGp = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    $gpArgs = @('-m', 'pip', 'install', '--disable-pip-version-check', 'vgamepad>=0.1.0')
+    if ($Wheelhouse) { $gpArgs += @('--no-index', '--find-links', $Wheelhouse) }
+    else { $gpArgs += @('-i', 'https://pypi.tuna.tsinghua.edu.cn/simple') }
+    & $venvPy @gpArgs
+    if ($LASTEXITCODE -ne 0) {
+      Write-Host "  [提示] vgamepad 安装未成功（不影响键鼠驱动，手柄模式可使用 dryRun: true 干跑）。" -ForegroundColor Yellow
+    } else {
+      Info "vgamepad 已安装（卸载命令：pip uninstall -y vgamepad）"
+    }
+  } finally {
+    $ErrorActionPreference = $prevEapGp
   }
 }
 & $venvPy -c "import onnxruntime, rapidocr_onnxruntime, numpy, PIL; print('依赖 OK')"
@@ -302,8 +326,19 @@ if (-not $hasDep) {
   $dedupBundles += $depName
 }
 $pkg.dsh.profile.bundles = @($dedupBundles)
-        $bakPath = $pkgPath + '.omnivision-bak'
-        Copy-Item $pkgPath $bakPath -Force
+        $baseBakPath = $pkgPath + '.omnivision-bak'
+        if (Test-Path $baseBakPath) {
+          $tsTag = Get-Date -Format 'yyyyMMdd-HHmmss'
+          $bakPath = "$pkgPath.omnivision-bak.$tsTag"
+          $bakSeq = 1
+          while (Test-Path $bakPath) {
+            $bakPath = "$pkgPath.omnivision-bak.$tsTag.$bakSeq"
+            $bakSeq++
+          }
+        } else {
+          $bakPath = $baseBakPath
+        }
+        Copy-Item $pkgPath $bakPath
         Write-Utf8NoBom $pkgPath ($pkg | ConvertTo-Json -Depth 30)
         $nodeCheck = Get-ChildItem (Join-Path $DshHome 'dsh-runtimes') -Recurse -Filter 'node.exe' -ErrorAction SilentlyContinue |
           Where-Object { $_.FullName -match '\\node\\bin\\node\.exe$' } | Select-Object -First 1
@@ -329,12 +364,7 @@ Info "跑 pnpm install（第一次可能要几十秒）"
 Push-Location $profileDir
 try {
   & $nodeExe.FullName $pnpmJs.FullName install
-if ($LASTEXITCODE -ne 0) {
-  if (Test-Path $bakPath) { Copy-Item $bakPath $pkgPath -Force
-    Write-Host "  [回滚] pnpm 失败，已恢复 profile 备份 $bakPath" -ForegroundColor Yellow
-  }
-  Fail "pnpm install 失败，已回滚 profile。检查网络后重跑本脚本。"
-}
+  if ($LASTEXITCODE -ne 0) { Fail "pnpm install 失败。检查网络后重跑本脚本。" }
 } finally {
   Pop-Location
 }
@@ -349,4 +379,4 @@ Write-Host "请【完全退出 DSH】（托盘也要退），再重新打开。"
 Write-Host "打开后随便问一句「用 vision_status 看看视觉层状态」验证。" -ForegroundColor Yellow
 Write-Host ""
 Write-Host "想换数据目录：重跑本脚本加 -DataDir 'D:\你的目录'" -ForegroundColor DarkGray
-Write-Host "卸载：删掉 $DataDir，再从 profile 的 package.json 里去掉 $depName（或让 DSH 插件管理器移除）。" -ForegroundColor DarkGray
+Write-Host "卸载：先完全退出 DSH 并从 profile 的 package.json 里去掉 $depName（或让 DSH 插件管理器移除后跑一次 pnpm install），再删除 $pluginDir 与 $DataDir。" -ForegroundColor DarkGray

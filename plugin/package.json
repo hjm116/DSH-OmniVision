@@ -1,9 +1,9 @@
 {
   "name": "@local/dsh-omnivision",
-  "version": "0.15.3",
+  "version": "0.17.12",
   "private": true,
   "type": "module",
-  "description": "OmniVision v0.15.3 开源发行版：面向 DeepSeek-V4.1-Flash 原生多模态的全感官桌面伴侣底座（追剧2x2宫格+WASAPI/SenseVoiceSmall、单机游戏硬件扫描码+默认干跑快反射+F12急停、按需局部OCR）。",
+  "description": "OmniVision v0.17.12 全感官桌面伴侣：模块级 DXcam 采集锁与单例引用计数、VisionSensor keyframes 锁闭环、vision_action 与输入原语释放重试/急停兜底及关闭冻结同步（手柄真实输出与 Windows DXcam 崩溃根因未经真机验证）。",
   "exports": {
     ".": "./host.js",
     "./package.json": "./package.json",

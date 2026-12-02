@@ -1,0 +1,14 @@
+{
+  "name": "Fish-Speech 本地流式语音接口",
+  "provider": "http-tts",
+  "endpoint": "http://127.0.0.1:8080/v1/tts",
+  "method": "POST",
+  "skipSilentToken": "[SILENT]",
+  "bargeInInterrupt": true,
+  "payloadTemplate": {
+    "text": "{{text}}",
+    "reference_id": "whale_girl",
+    "format": "wav",
+    "streaming": false
+  }
+}

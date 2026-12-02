@@ -192,7 +192,9 @@ vision_watch{action:"stop"}
 - 全屏不是指定窗口时，**动态壁纸/动画桌宠会被判为变化**——这类环境请用 `windowMatch` 或调高阈值。
 - 不接语音、不自动回复，只投消息。
 
-## 动作层：vision_action（v0.7.0）
+## 动作层：vision_action（v0.7.0；v0.17.12 安全边界说明）
+
+> **安全边界**：`vision_action` 为通用桌面 UI 操作工具，**不受窗口锁约束，调用前自行确认前台**；已接入全局急停（`emergency_stop`）与关闭冻结（`_closing`）约束，并在释放失败时自动重试一次、仍失败则记日志并触发急停兜底。
 
 一次调用完成「定位 → 执行 → 验证」，不再借别的插件的手：
 
@@ -658,3 +660,27 @@ vision_understand{thumbWidth:1600}             # 小字要看清
 
 - `DSH_OMNIVISION_PYTHON`：python 可执行文件，默认 `<数据目录>\venv\Scripts\python.exe`
 - `DSH_OMNIVISION_DIR`：数据目录（venv/frames 的上级），默认 `<数据目录>`
+
+---
+
+## v0.17.10 伴侣执行层与缓存边界补充
+
+### 1. 区域截图遮挡边界
+- `vision_look` / `vision_understand` / `watch` 抓取的是屏幕合成器对应矩形区域的像素：**当目标窗口被其他上层窗口遮挡时，区域截图会直接读取到上层窗口的画面**。
+- 如需观察特定窗口，请确保目标窗口处于可见且未被遮挡状态，或传入 `frame` 参数复用历史帧。
+
+### 2. 键鼠与手柄 `dryRun` 语义对照
+
+| 场景 | 键鼠 (`SafeGameDriver`) | 手柄 (`SafeGamepadDriver`) |
+| :--- | :--- | :--- |
+| `OMNIVISION_DRY_RUN=1` 且省略 `dryRun` | 干跑记录 | 干跑记录 |
+| 显式 `dryRun: true` | 干跑记录（仍受急停与关闭冻结拦截） | 干跑记录（仍受急停与关闭冻结拦截，不依赖 `vgamepad`） |
+| 显式 `dryRun: false` 或生产默认省略 `dryRun` | 真实输入（强制校验急停、关闭冻结、窗口锁与前台焦点） | 未装 `vgamepad` 时明确返回 `VGAMEPAD_UNAVAILABLE`（`ok: false`），绝不静默假成功；已装则走真实输入并执行同等安全锁 |
+| 无 `vgamepad` 时的保活操作 | — | `status`、`reset`/`neutral`/`release_all`、`emergency_stop` 正常可用 |
+
+- **真机验证说明**：手柄真实输出未经 ViGEmBus 真机验证（ViGEmBus v1.22.0 上游已归档停更）。
+- **异常双重归零**：手柄初始化/发送失败时返回 `internal_reset`、`device_reset`、`reset_error` 字段，保留原始错误并立即丢弃坏句柄（`self._pad = None`）。
+
+### 3. 缓存与强制重解析
+- `FrameCache` 与 `sem_cache` 均使用 `1/8` 灰度缩略图差分复核（`shape` 变更 / 全图均值 `>= 0.8` / `delta > 12` 像素数 `>= 4` / `32×32` 块均值 `> 5.0`）。
+- `vision_look` 与 `vision_understand` 均支持 `force: true`，同时跳过画面缓存、OCR 框签名缓存与语义缓存。

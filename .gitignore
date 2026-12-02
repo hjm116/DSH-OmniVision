@@ -4,24 +4,18 @@ __pycache__/
 *.egg-info/
 .venv/
 venv/
-env/
 
-# 运行时产物（安装后生成，不应提交）
-omnivision.config.json
+# Runtime & user local config
+plugin/omnivision.config.json
 frames/
 logs/
-out/
-_capture/
+*.omnivision-bak
 models/sense-voice/
+*.wav
+*.mp3
 
-# 调试/临时
-*.log
-*.tmp
-*.bak
-.omnivision-bak
-
-# 编辑器/系统
-.vscode/
-.idea/
+# OS & Editors
 .DS_Store
 Thumbs.db
+.vscode/
+.idea/

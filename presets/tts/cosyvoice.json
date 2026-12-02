@@ -1,0 +1,12 @@
+{
+  "name": "CosyVoice 本地语音接口",
+  "provider": "http-tts",
+  "endpoint": "http://127.0.0.1:50000/inference_sft",
+  "method": "POST",
+  "skipSilentToken": "[SILENT]",
+  "bargeInInterrupt": true,
+  "payloadTemplate": {
+    "tts_text": "{{text}}",
+    "spk_id": "中文女"
+  }
+}

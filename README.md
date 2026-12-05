@@ -1,6 +1,8 @@
 # DSH-OmniVision（`@local/dsh-omnivision`）
 
-> 版本与下载以 [Releases](https://github.com/hjm116/DSH-OmniVision/releases) 为准。
+> 版本与下载以 [Releases](https://github.com/hjm116/DSH-OmniVision/releases) 为准。当前主分支的源码版本与部分历史发行附件不一致，请勿将 Tag 源码视为对应附件的完整构建输入。
+>
+> **第三方许可与安装提示（2026-12-05）：** 正在核查历史发行附件的模型许可与交付材料，详见 [第三方声明](THIRD-PARTY-NOTICES.md)。v0.17.10 的可选 `-InstallGamepad` 路径可能通过 vgamepad 的安装逻辑启动其随附的旧版 ViGEmBus MSI；若不希望触发该安装，请暂勿使用该可选路径。实际触发情况依赖环境，尚未实机确认。
 
 面向 **DeepSeek Harness (DSH)** 与 **DeepSeek-V4.1-Flash 原生多模态** 的开源全感官桌面伴侣底座——让你的鲸鱼娘真正拥有**看屏、听剧、陪玩/单机代打、弹幕字幕（预览）**能力，同时 100% 保持你原有的人设与说话风格。
 
@@ -163,6 +165,6 @@ node tests/test_host_syntax.mjs
 
 第三方依赖与模型（RapidOCR / ONNX Runtime / uiautomation / OpenCV / Pillow / NumPy / sherpa-onnx / dxcam / PyAudioWPatch / PP-OCRv4 / OmniParser / SenseVoiceSmall）各自遵循其适用许可，现有披露见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
 
-**许可说明更正（2026-12-05）：** 旧版 OmniParser `icon_detect`（YOLOv8）上游权重采用 AGPL-3.0，而非 MIT，见[上游模型卡](https://huggingface.co/microsoft/OmniParser-v2.0)及[模型许可证](https://huggingface.co/microsoft/OmniParser-v2.0/blob/main/icon_detect/LICENSE)。本仓库中的社区 ONNX 导出权重的具体来源、授权链及分发义务仍待核查。SenseVoiceSmall 官方权重适用 FunASR 模型许可，而非推理库的 Apache-2.0；本项目按需获取的 ONNX 转换版本及 OCR 权重的具体资产溯源情况见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。早期将第三方模型标为 MIT 或将整个发行包描述为纯 MIT 的表述不准确，以本更正为准。此次仅修正文档，不改变检测功能或模型分发方式；历史发行记录及相关合规义务仍需另行核查。
+**许可说明更正（2026-12-05）：** 独立审查将旧版图标 ONNX 定位到 [Xenova 社区导出](https://huggingface.co/onnx-community/OmniParser-icon_detect/blob/eca925a31e6ffd99d25cd50de9c344f2bd5f239c/onnx/model.onnx)，其张量与发布时间证据指向 [Microsoft OmniParser v1](https://huggingface.co/microsoft/OmniParser/blob/9a02350f935534e9c9c29d0e6f28e4d1aff36a5c/README.md)，而非此前文档所称的 v2.0；v1 的 `icon_detect` 上游权重采用 [AGPL-3.0](https://huggingface.co/microsoft/OmniParser/blob/9a02350f935534e9c9c29d0e6f28e4d1aff36a5c/icon_detect/LICENSE)。社区导出的完整授权链、确切转换输入、对应源码及分发义务仍待核查。OCR 权重与 RapidOCR 上游制品匹配，SenseVoiceSmall 权重与词表的当前下载样本已有指纹证据；其适用模型协议不同于推理库的许可。早期 NOTICE 中的图标 MIT 标记、语音 Apache-2.0 标记及模型不随包分发的笼统描述需要更正。请查阅 [资产、署名与分发说明](THIRD-PARTY-NOTICES.md)。此次仅更新仓库文档与许可材料，不改变模型或产品行为；历史附件没有因此得到补正，发行合规尚未验收。
 
-> 架构思路参考：[dsh-screen-attention](https://github.com/EXarchive/dsh-screen-attention)、[screen-use](https://github.com/tongriyaotxt/screen-use)、[dsh-dsgirl](https://github.com/xiazhiyehuo/dsh-dsgirl)、[dsh-feiyu-commander](https://github.com/yuanstarstar/dsh-feiyu-commander)（均为思路借鉴，未链接其代码）。
+> 架构思路参考：[dsh-screen-attention](https://github.com/EXarchive/dsh-screen-attention)、[screen-use](https://github.com/tongriyaotxt/screen-use)、[dsh-dsgirl](https://github.com/xiazhiyehuo/dsh-dsgirl)、[dsh-feiyu-commander](https://github.com/yuanstarstar/dsh-feiyu-commander)（项目原声明为架构思路参考；具体素材、外部脚本及代码出处仍在核查，参见第三方声明）。

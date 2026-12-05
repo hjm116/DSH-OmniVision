@@ -595,8 +595,8 @@ vision_understand{thumbWidth:1600}             # 小字要看清
 
 `vision_look{icons:true}` 会在文字元素之外补一层「**可点控件**」：
 
-- 模型：`OmniParser icon_detect`（microsoft/OmniParser-v2.0 的 icon_detect，社区 ONNX 导出），
-  纯 onnxruntime，**不用 torch、不用转换**。文件 `models/omniparser-icon/model.onnx`，11.57MB。
+- 模型：`OmniParser icon_detect`（[Xenova 社区 ONNX 导出](https://huggingface.co/onnx-community/OmniParser-icon_detect/blob/eca925a31e6ffd99d25cd50de9c344f2bd5f239c/onnx/model.onnx)，独立审查的张量及时间证据指向 [Microsoft OmniParser v1](https://huggingface.co/microsoft/OmniParser/blob/9a02350f935534e9c9c29d0e6f28e4d1aff36a5c/README.md)，原始权重上游为 AGPL-3.0；确切导出输入与授权链仍待核查），
+  纯 onnxruntime，运行时**不用 torch、不用转换**。文件 `models/omniparser-icon/model.onnx`，11.57 MiB；SHA256 `199626646b896fc40be49f30185f8c03a7ad066c24cb9ab73c17d0c6f3521f2c`。许可及来源见仓库根目录 `THIRD-PARTY-NOTICES.md`。
 - 输入：等比缩到最长边 1280、**补灰边到 32 的倍数**（这个导出不吃任意宽高，720×1280 会报 Concat 错）。
 - 后处理：conf 0.3、NMS 0.45（ONNX 不带 NMS），坐标映射回原图。
 - **合并策略**（`blend_icons`）：模型框到的控件不直接塞进列表，先看框里有没有文字——

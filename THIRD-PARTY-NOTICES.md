@@ -24,13 +24,21 @@
 
 | 模型 | 用途 | 许可 | 来源 |
 |---|---|---|---|
-| PP-OCRv4（det / rec / cls） | 文字识别 | Apache-2.0 | [RapidOCR models](https://github.com/RapidAI/RapidOCR) |
+| PP-OCRv4 det（`ch_PP-OCRv4_det_infer.onnx`） | 文字检测 | Apache-2.0（上游模型系列；本地文件待溯源核验） | [RapidOCR 模型许可与署名](https://github.com/RapidAI/RapidOCR/blob/main/python/MODEL_LICENSES.md) |
+| PP-OCRv4 rec（`ch_PP-OCRv4_rec_infer.onnx`） | 文字识别 | Apache-2.0（上游模型系列；本地文件待溯源核验） | 同上 |
+| PP-OCR mobile v2.0 cls（`ch_ppocr_mobile_v2.0_cls_infer.onnx`） | 文字方向分类 | Apache-2.0（上游模型系列；本地文件待溯源核验） | 同上 |
 | OmniParser `icon_detect`（旧版 YOLOv8，社区 ONNX 导出） | UI 图标检测 | AGPL-3.0（上游权重；具体 ONNX 授权链待核查） | [上游模型卡](https://huggingface.co/microsoft/OmniParser-v2.0) / [模型许可证](https://huggingface.co/microsoft/OmniParser-v2.0/blob/main/icon_detect/LICENSE) |
-| SenseVoiceSmall（int8） | 中文/多语语音转写 | Apache-2.0 | [k2-fsa/sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)（模型分发） |
+| SenseVoiceSmall（int8 ONNX） | 中文/多语语音转写 | FunASR 模型许可 v1.1（上游官方权重；转换仓库指向 FunASR，实际下载文件版本仍待核验） | [官方模型卡](https://huggingface.co/FunAudioLLM/SenseVoiceSmall) / [转换版本 LICENSE](https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/blob/2365baeacb507f821a0c8120fcee3d484dba7a07/LICENSE) / [FunASR 模型协议原文](https://github.com/modelscope/FunASR/blob/58830eca4012644aac0c3218c3ccc7d98f003fda/MODEL_LICENSE) |
 
 **模型分发方式（本仓库当前基线）：** `models/rapidocr/` 的 OCR 权重与 `models/omniparser-icon/` 的图标权重已随仓库提供，安装器从本地包复制到数据目录；默认发行包包含这些轻量模型。SenseVoiceSmall 语音模型不在默认包内，由 `install.ps1 -InstallCompanionExtras` 按需下载（`-SkipSenseVoiceModel` 可跳过）。
 
 **许可说明更正（2026-12-05）：** 旧版 `icon_detect` 的上游许可不是 MIT，早期对应条目的 MIT 标记及“模型权重不打包”的笼统描述不准确。本仓库的 `models/omniparser-icon/model.onnx` 为社区导出版本（见 `plugin/docs/DETAIL.md`），其原始权重来源、转换记录、适用许可及对应分发义务仍需核查。本次文档更正不构成对当前或历史分发合规性的确认，也不改变权重、安装方式或运行行为。
+
+### 许可核查补充（2026-12-05）
+
+- **SenseVoiceSmall：** 官方模型由 FunAudioLLM / FunASR（Alibaba Group）提供，转换版本由 csukuangfj / sherpa-onnx 发布。转换仓库在修订 `2365baeacb507f821a0c8120fcee3d484dba7a07` 的 LICENSE 指向 FunASR 许可说明；FunASR 模型协议 v1.1 要求注明来源、作者并保留模型名称，不能将推理库的 Apache-2.0 直接用于模型权重。现有安装器使用可变 `main` 下载路径，尚未固定修订或验证文件 SHA256；实际历史下载文件、`tokens.txt` 及相应授权记录仍待核查。参考该固定修订的 [model.int8.onnx 文件页](https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/blob/2365baeacb507f821a0c8120fcee3d484dba7a07/model.int8.onnx)，上游公布的 SHA256 为 `c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51`（仅上游参考值，非本地实测）。
+- **OCR 权重：** RapidOCR 的模型许可说明覆盖其模型注册表中的 Apache-2.0 权重，包括旧版文字方向分类模型；不能仅凭文件名确认本仓库 ONNX 的来源与字节一致性。需补齐三个文件的来源、版本、SHA256、适用许可证原件及相关署名/NOTICE。RapidOCR 模型许可说明不自动覆盖词典、字体等非模型资源。
+- **核查边界：** 当前清单依据仓库基线 `06f5a8058e50a27a6364fa472a6da717c912637e`；未逐包验证所有 Release 附件，也未审定全部运行时依赖。不得将本次披露更正视为发行合规验收通过。
 
 ## 架构参考（仅思路，无代码）
 

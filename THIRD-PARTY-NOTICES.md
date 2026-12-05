@@ -17,7 +17,7 @@
 | [PyYAML](https://github.com/yaml/pyyaml)（`yaml`） | 配置解析 | MIT | |
 | [dxcam](https://github.com/ra1nty/DXcam)（可选） | DXGI 高速抓屏 | MIT | `-InstallCompanionExtras` 按需安装 |
 | [PyAudioWPatch](https://github.com/s0d3s/PyAudioWPatch)（可选） | WASAPI 回环内录 | Apache-2.0（审查样本 0.2.12.9） | [原文](https://github.com/s0d3s/PyAudioWPatch/blob/v0.2.12.9/LICENSE.txt)；含 PortAudio，原生组件另核 |
-| [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)（可选） | 本地语音转写 | Apache-2.0 | 同上 |
+| [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)（可选） | 本地语音转写 | Apache-2.0 | 通过 `-InstallCompanionExtras` 按需安装 |
 | [faster-whisper](https://github.com/SYSTRAN/faster-whisper)（可选兜底） | 本地语音转写备选 | MIT；模型、VAD 及原生依赖另核 | 运行时可选，所查安装器未主动安装 |
 | [edge-tts](https://github.com/rany2/edge-tts)（较新发行附件） | 在线语音合成 | LGPL-3.0-only AND MIT（审查样本 7.4.2，按文件适用） | [原文](https://github.com/rany2/edge-tts/blob/7.4.2/LICENSE)；服务与输出条款另核 |
 | [vgamepad](https://github.com/yannbouteiller/vgamepad)（v0.17.10 可选） | 虚拟手柄 | MIT（主体）；ViGEmClient MIT、ViGEmBus BSD-3-Clause | 可间接携带并启动旧 MSI，见下文 |
@@ -43,7 +43,7 @@
 
 ### 按需下载或用户提供
 
-SenseVoiceSmall 官方权重来自 Alibaba Group / iic（FunAudioLLM / FunASR），ONNX 转换发布者为 csukuangfj / k2-fsa。当前固定修订 `2365baeacb507f821a0c8120fcee3d484dba7a07` 的 [转换 LICENSE](https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/blob/2365baeacb507f821a0c8120fcee3d484dba7a07/LICENSE) 指向 FunASR；官方权重的模型许可与 sherpa-onnx 推理库 Apache-2.0 不同。
+SenseVoiceSmall 官方权重来自 Alibaba Group / iic（FunAudioLLM / FunASR），[官方模型卡](https://huggingface.co/FunAudioLLM/SenseVoiceSmall) 的 `license_link` 明确指向 [FunASR 模型许可协议](https://github.com/modelscope/FunASR/blob/main/MODEL_LICENSE)，不同于 sherpa-onnx 推理库的 Apache-2.0。ONNX 转换发布者为 csukuangfj / k2-fsa；固定修订 `2365baeacb507f821a0c8120fcee3d484dba7a07` 的 [转换 LICENSE](https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/blob/2365baeacb507f821a0c8120fcee3d484dba7a07/LICENSE) 实际指向 [FunASR README 的许可章节](https://github.com/modelscope/FunASR?tab=readme-ov-file#license)。转换件及词表的授权范围仍待确认。
 
 | 下载资产 | 字节数 | SHA256（审查日样本） |
 |---|---:|---|

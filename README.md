@@ -159,8 +159,10 @@ node tests/test_host_syntax.mjs
 
 ## 📄 License
 
-本项目自有代码采用 **MIT License**（见 [LICENSE](LICENSE)）。
+本项目自有代码采用 **MIT License**（见 [LICENSE](LICENSE)）。该声明不代表整个发行包、第三方依赖或模型权重均采用 MIT 许可。
 
-第三方依赖与模型（RapidOCR / ONNX Runtime / uiautomation / OpenCV / Pillow / NumPy / sherpa-onnx / dxcam / PyAudioWPatch / PP-OCRv4 / OmniParser / SenseVoiceSmall）各自遵循其原始许可，完整清单见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
+第三方依赖与模型（RapidOCR / ONNX Runtime / uiautomation / OpenCV / Pillow / NumPy / sherpa-onnx / dxcam / PyAudioWPatch / PP-OCRv4 / OmniParser / SenseVoiceSmall）各自遵循其适用许可，现有披露见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
+
+**许可说明更正（2026-12-05）：** 旧版 OmniParser `icon_detect`（YOLOv8）上游权重采用 AGPL-3.0，而非 MIT，见[上游模型卡](https://huggingface.co/microsoft/OmniParser-v2.0)及[模型许可证](https://huggingface.co/microsoft/OmniParser-v2.0/blob/main/icon_detect/LICENSE)。本仓库中的社区 ONNX 导出权重的具体来源、授权链及分发义务仍待核查。早期将第三方模型标为 MIT 或将整个发行包描述为纯 MIT 的表述不准确，以本更正为准。此次仅修正文档，不改变检测功能或模型分发方式；历史发行记录及相关合规义务仍需另行核查。
 
 > 架构思路参考：[dsh-screen-attention](https://github.com/EXarchive/dsh-screen-attention)、[screen-use](https://github.com/tongriyaotxt/screen-use)、[dsh-dsgirl](https://github.com/xiazhiyehuo/dsh-dsgirl)、[dsh-feiyu-commander](https://github.com/yuanstarstar/dsh-feiyu-commander)（均为思路借鉴，未链接其代码）。

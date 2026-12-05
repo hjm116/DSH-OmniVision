@@ -1,6 +1,6 @@
 # 第三方组件与许可（THIRD-PARTY NOTICES）
 
-本项目的自有代码采用 **MIT License**（见根目录 `LICENSE`）。以下组件/模型为第三方作品，各自遵循其原始许可；本项目不修改、不打包其源代码，仅按许可使用。
+本项目的自有代码采用 **MIT License**（见根目录 `LICENSE`）。以下组件及模型为第三方作品，各自遵循其适用许可。根目录 MIT 声明不覆盖第三方作品；本清单为当前披露记录，尚不代表全部第三方资产及其分发义务已完成核查。
 
 ---
 
@@ -25,10 +25,12 @@
 | 模型 | 用途 | 许可 | 来源 |
 |---|---|---|---|
 | PP-OCRv4（det / rec / cls） | 文字识别 | Apache-2.0 | [RapidOCR models](https://github.com/RapidAI/RapidOCR) |
-| OmniParser `icon_detect` | UI 图标检测 | MIT | [microsoft/OmniParser](https://github.com/microsoft/OmniParser) |
+| OmniParser `icon_detect`（旧版 YOLOv8，社区 ONNX 导出） | UI 图标检测 | AGPL-3.0（上游权重；具体 ONNX 授权链待核查） | [上游模型卡](https://huggingface.co/microsoft/OmniParser-v2.0) / [模型许可证](https://huggingface.co/microsoft/OmniParser-v2.0/blob/main/icon_detect/LICENSE) |
 | SenseVoiceSmall（int8） | 中文/多语语音转写 | Apache-2.0 | [k2-fsa/sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)（模型分发） |
 
-**模型权重不打包进主发布包**（主包 ~24MB），由 `install.ps1 -InstallCompanionExtras` 按需下载（`-SkipSenseVoiceModel` 可跳过）。
+**模型分发方式（本仓库当前基线）：** `models/rapidocr/` 的 OCR 权重与 `models/omniparser-icon/` 的图标权重已随仓库提供，安装器从本地包复制到数据目录；默认发行包包含这些轻量模型。SenseVoiceSmall 语音模型不在默认包内，由 `install.ps1 -InstallCompanionExtras` 按需下载（`-SkipSenseVoiceModel` 可跳过）。
+
+**许可说明更正（2026-12-05）：** 旧版 `icon_detect` 的上游许可不是 MIT，早期对应条目的 MIT 标记及“模型权重不打包”的笼统描述不准确。本仓库的 `models/omniparser-icon/model.onnx` 为社区导出版本（见 `plugin/docs/DETAIL.md`），其原始权重来源、转换记录、适用许可及对应分发义务仍需核查。本次文档更正不构成对当前或历史分发合规性的确认，也不改变权重、安装方式或运行行为。
 
 ## 架构参考（仅思路，无代码）
 
